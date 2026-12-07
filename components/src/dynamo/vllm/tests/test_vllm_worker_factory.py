@@ -5284,3 +5284,32 @@ def test_drain_waits_until_every_engine_is_idle():
         asyncio.run(factory.drain_in_flight_requests())
     assert busy.get_num_unfinished_requests.call_count == 3
     assert idle_later.get_num_unfinished_requests.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "timeout, answers, polls",
+    [
+        ("", [[False]], 0),
+        ("60", [[False, True], [True, True]], 2),
+        ("0.01", None, None),
+    ],
+)
+def test_registration_waits_for_every_rank_kv_connector(
+    monkeypatch, timeout, answers, polls
+):
+    """A worker registers once every rank's offloading tier is set up."""
+    from dynamo.vllm import worker_factory as worker_factory_module
+
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", timeout)
+    monkeypatch.setattr(worker_factory_module.asyncio, "sleep", AsyncMock())
+    rpc = (
+        AsyncMock(return_value=[False, True])
+        if answers is None
+        else AsyncMock(side_effect=answers)
+    )
+    engine = Mock(collective_rpc=rpc)
+    asyncio.run(worker_factory_module.wait_for_kv_connector_ready(engine))
+    if polls is not None:
+        assert engine.collective_rpc.await_count == polls
+    else:
+        assert engine.collective_rpc.await_count >= 1
