@@ -225,17 +225,12 @@ def test_mx_source_fails_without_gpus(monkeypatch):
         mx_source.main(["--source-key", "ckpt-1"])
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
-    reason="modelexpress and torch required",
-)
-@pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
-def test_mx_source_stops_advertising_before_releasing_its_weights(
-    monkeypatch, publish_error
-):
-    import threading
+def _fake_mx_source(monkeypatch, events, sessions, publish_error=None):
+    """Stand in for the GMS sessions, CUDA and ModelExpress `serve` uses.
 
-    events = []
+    Each of `sessions` is the lease states its session reports, in order, as
+    (epoch, readers, waiting writers); a callable among them runs first.
+    """
     ctx = SimpleNamespace(
         mx_client=None,
         nixl_manager=None,
@@ -257,17 +252,31 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         if publish_error is not None:
             raise publish_error
 
+    def connect(*_args, **_kwargs):
+        states = iter(sessions.pop(0))
+
+        def lease_state():
+            state = next(states)
+            if callable(state):
+                state()
+                state = next(states)
+            epoch, readers, waiting_writers = state
+            return SimpleNamespace(
+                epoch=epoch, readers=readers, waiting_writers=waiting_writers
+            )
+
+        return SimpleNamespace(
+            close=lambda: events.append("close session"), lease_state=lease_state
+        )
+
     vmm = SimpleNamespace(
         ensure_initialized=lambda: None,
         runtime_set_device=lambda _device: None,
         get_allocation_granularity=lambda _device: 2**21,
     )
-    session = SimpleNamespace(close=lambda: events.append("close session"))
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
-    monkeypatch.setattr(
-        mx_source, "_GMSClientSession", lambda *_args, **_kwargs: session
-    )
+    monkeypatch.setattr(mx_source, "_GMSClientSession", connect)
     monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
     monkeypatch.setattr(
         mx_source,
@@ -287,6 +296,20 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         strategy_base, "unpublish_metadata", lambda _ctx: events.append("unpublish")
     )
     monkeypatch.setattr(publish, "publish_metadata_and_ready", publish_and_ready)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
+    reason="modelexpress and torch required",
+)
+@pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
+def test_mx_source_stops_advertising_before_releasing_its_weights(
+    monkeypatch, publish_error
+):
+    import threading
+
+    events = []
+    _fake_mx_source(monkeypatch, events, [[(1, 1, 0)]], publish_error)
     stop = threading.Event()
     stop.set()
 
@@ -297,6 +320,48 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
             mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
 
     assert events == [
+        "publish",
+        "unpublish",
+        "shutdown agent",
+        "unmap",
+        "close session",
+    ]
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
+    reason="modelexpress and torch required",
+)
+@pytest.mark.timeout(10)
+def test_mx_source_yields_to_a_waiting_writer_and_serves_the_next_epoch(monkeypatch):
+    import threading
+
+    events = []
+    stop = threading.Event()
+    _fake_mx_source(
+        monkeypatch,
+        events,
+        [
+            # Epoch 1 is served until only this lease keeps a writer waiting.
+            [(1, 2, 0), (1, 2, 1), (1, 1, 1)],
+            # The writer gave up: epoch 1 is still there and is not served.
+            [(1, 1, 0)],
+            # The writer committed epoch 2: served until stopped.
+            [(2, 2, 0), stop.set, (2, 2, 0)],
+        ],
+    )
+    monkeypatch.setattr(mx_source, "_LEASE_POLL_SECONDS", 0, raising=False)
+
+    mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+
+    assert events == [
+        "publish",
+        # The writer's wait is bounded: the lease goes first.
+        "shutdown agent",
+        "unmap",
+        "close session",
+        "unpublish",
+        "close session",
         "publish",
         "unpublish",
         "shutdown agent",
