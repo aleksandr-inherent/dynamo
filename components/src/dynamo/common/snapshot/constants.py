@@ -23,6 +23,9 @@ SNAPSHOT_COMPLETE_FILE = "snapshot-complete"
 RESTORE_COMPLETE_FILE = "restore-complete"
 RESTORE_FAILED_FILE = "restore-failed"
 SNAPSHOT_REFRESH_ENVIRONMENT_FILE = "refresh-environment"
+# Snapshot agents that keep restore results off the control volume write
+# restore-complete here, in the restored container's own root filesystem.
+RESTORE_SENTINEL_DIR = "/tmp/snapshot-restore"
 READY_FOR_SNAPSHOT_FILE = "ready-for-snapshot"
 
 RESTORE_RUNTIME_ENV_NAMES = {

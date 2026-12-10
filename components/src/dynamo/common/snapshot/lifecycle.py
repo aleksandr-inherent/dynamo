@@ -13,6 +13,7 @@ from typing import Any, Generic, TypeVar
 from dynamo.common.snapshot.constants import (
     READY_FOR_SNAPSHOT_FILE,
     RESTORE_COMPLETE_FILE,
+    RESTORE_SENTINEL_DIR,
     SNAPSHOT_COMPLETE_FILE,
     SNAPSHOT_CONTROL_DIR_ENV,
 )
@@ -80,11 +81,14 @@ class SnapshotConfig:
 
     async def _wait_for_sentinel(self) -> str:
         snapshot_path = Path(self.control_dir) / SNAPSHOT_COMPLETE_FILE
-        restore_path = Path(self.control_dir) / RESTORE_COMPLETE_FILE
+        restore_paths = [
+            Path(directory) / RESTORE_COMPLETE_FILE
+            for directory in (RESTORE_SENTINEL_DIR, self.control_dir)
+        ]
         while True:
             if snapshot_path.exists():
                 return "snapshot"
-            if restore_path.exists():
+            if any(path.exists() for path in restore_paths):
                 return "restore"
             await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
 
