@@ -13,6 +13,7 @@ from dynamo.common.snapshot.constants import (
     RESTORE_COMPLETE_FILE,
     SNAPSHOT_CONTROL_DIR_ENV,
 )
+from dynamo.common.snapshot import lifecycle as lifecycle_module
 from dynamo.common.snapshot.lifecycle import SnapshotConfig, elect_and_wake
 from dynamo.common.snapshot.restore_context import (
     refresh_snapshot_restore_config,
@@ -39,9 +40,13 @@ class _PauseController:
         pass
 
 
+@pytest.mark.parametrize("in_sentinel_dir", [False, True])
 async def test_snapshot_lifecycle_returns_paused_after_restore_sentinel(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, in_sentinel_dir
 ):
+    sentinel_dir = tmp_path / "snapshot-restore"
+    sentinel_dir.mkdir()
+    monkeypatch.setattr(lifecycle_module, "RESTORE_SENTINEL_DIR", str(sentinel_dir))
     monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     controller = _PauseController()
@@ -58,12 +63,15 @@ async def test_snapshot_lifecycle_returns_paused_after_restore_sentinel(
         assert controller.paused is True
         assert (tmp_path / READY_FOR_SNAPSHOT_FILE).exists()
 
-        (tmp_path / RESTORE_COMPLETE_FILE).write_text("done", encoding="utf-8")
+        restore_complete = (sentinel_dir if in_sentinel_dir else tmp_path) / (
+            RESTORE_COMPLETE_FILE
+        )
+        restore_complete.write_text("done", encoding="utf-8")
 
         assert await lifecycle is True
         assert controller.resumed is False
         assert not (tmp_path / READY_FOR_SNAPSHOT_FILE).exists()
-        assert (tmp_path / RESTORE_COMPLETE_FILE).read_text(encoding="utf-8") == "done"
+        assert restore_complete.read_text(encoding="utf-8") == "done"
     finally:
         if not lifecycle.done():
             lifecycle.cancel()
