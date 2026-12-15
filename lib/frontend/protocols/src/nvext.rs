@@ -152,6 +152,13 @@ impl NvExt {
         NvExtBuilder::default()
     }
 
+    /// Whether the request names a worker to run on, so selection must not move it elsewhere.
+    pub fn has_worker_target(&self) -> bool {
+        self.backend_instance_id.is_some()
+            || self.prefill_worker_id.is_some()
+            || self.decode_worker_id.is_some()
+    }
+
     pub fn has_query_instance_id_annotation(&self) -> bool {
         self.annotations.as_ref().is_some_and(|annotations| {
             annotations

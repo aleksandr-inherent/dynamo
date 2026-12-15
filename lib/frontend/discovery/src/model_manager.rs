@@ -8,6 +8,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_kv_hints::KvTransferEnforcement;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
@@ -1572,7 +1573,31 @@ impl ModelManager {
     pub fn get_chat_completions_selection(
         &self,
         model: &str,
+        session: Option<&SessionAffinityId>,
     ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
+        let catalog = self.catalog.load();
+        let canonical = catalog
+            .aliases
+            .get(model)
+            .map(String::as_str)
+            .unwrap_or(model);
+        let entry = catalog
+            .models
+            .get(canonical)
+            .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?;
+        let selection = entry
+            .get_chat_engine_for_session(None, session)?
+            .ok_or_else(|| entry.engine_error(entry.has_chat_engine()))?;
+        Ok((canonical.to_owned(), selection))
+    }
+
+    /// Chat selection that keeps a session on the set whose router already binds it.
+    pub fn get_chat_completions_selection_for_session(
+        &self,
+        model: &str,
+        capability: Option<&str>,
+        session: Option<&SessionAffinityId>,
+    ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
             .aliases
@@ -1583,8 +1608,8 @@ impl ModelManager {
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy()?;
-        Ok((canonical.to_owned(), selection))
+            .get_chat_engine_for_session(capability, session)?;
+        Ok(selection.map(|selection| (canonical.to_owned(), selection)))
     }
 
     pub fn get_chat_completions_selection_for_capability(

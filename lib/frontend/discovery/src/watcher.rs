@@ -25,6 +25,7 @@ use dynamo_scheduler::host::PrefillLoadEstimator;
 use crate::WorkerSet;
 use crate::types::experimental::actions::{ActionFrame, ActionResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
+use crate::worker_set::SessionBindings;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
@@ -70,7 +71,8 @@ use dynamo_state_sync::{
 };
 
 use super::pipeline::{
-    ChatEngineFactoryCallback, build_preprocessed_routing_with_session_affinity_mode,
+    ChatEngineFactoryCallback, PreprocessedRouting,
+    build_preprocessed_routing_with_session_affinity_mode,
 };
 use super::{
     ModelManager,
@@ -924,6 +926,17 @@ impl ModelWatcher {
             } else {
                 None
             };
+            if let Some(affinity) = preprocessed_routing
+                .as_ref()
+                .and_then(PreprocessedRouting::session_affinity)
+            {
+                let configs = self
+                    .manager
+                    .get_or_create_runtime_config_watcher(&endpoint)
+                    .await
+                    .context("session binding runtime configs")?;
+                worker_set.set_session_bindings(Some(SessionBindings { affinity, configs }));
+            }
 
             // Add chat engine only if the model supports chat
             if card.model_type.supports_chat() {

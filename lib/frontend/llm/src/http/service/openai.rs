@@ -4789,15 +4789,21 @@ async fn chat_completions(
         .filter(|_| runtime_lora.is_some())
     {
         catalog::chat_selection(catalog, &model, capability)
-    } else if let Some(capability) = capability {
-        state
-            .manager()
-            .get_chat_completions_selection_for_capability(&model, capability)
     } else {
-        state
-            .manager()
-            .get_chat_completions_selection(&model)
-            .map(Some)
+        let session = request
+            .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+            .ok()
+            .filter(|_| {
+                !request
+                    .nvext
+                    .as_ref()
+                    .is_some_and(CommonNvExt::has_worker_target)
+            });
+        state.manager().get_chat_completions_selection_for_session(
+            &model,
+            capability,
+            session.as_deref(),
+        )
     }
     .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
     .and_then(|selected| {
@@ -5625,7 +5631,18 @@ async fn responses(
     }
     // Image omission and conversion can turn multimodal input into text.
     let auto_truncate = auto_truncation_requested && media_content_type.is_none();
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let session = request
+        .get::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
+        .ok()
+        .filter(|_| {
+            !request
+                .nvext
+                .as_ref()
+                .is_some_and(CommonNvExt::has_worker_target)
+        });
+    let engine_selection = state
+        .manager()
+        .get_chat_completions_selection(&model, session.as_deref());
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }

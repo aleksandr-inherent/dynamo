@@ -33,11 +33,13 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
+    session_affinity::AffinityCoordinator,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
 use dynamo_state_sync::{
@@ -186,6 +188,13 @@ fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
         .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
+/// A set router's session bindings, with the worker configs that say which bound ranks exist.
+#[derive(Clone)]
+pub(crate) struct SessionBindings {
+    pub(crate) affinity: AffinityCoordinator,
+    pub(crate) configs: RuntimeConfigWatch,
+}
+
 /// A set of workers from the same namespace/configuration with their own pipeline.
 pub struct WorkerSet {
     /// Full namespace (e.g., "ns-abc12345")
@@ -248,6 +257,9 @@ pub struct WorkerSet {
     /// deactivation/reactivation when Encode workers leave or rejoin.
     pub(crate) encoder_router: Option<Arc<EncoderRouter>>,
 
+    /// Session bindings of this set's router, read before the model chooses a set.
+    session_bindings: Option<SessionBindings>,
+
     /// Watcher for available instance IDs (from the Client's discovery watch).
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
@@ -308,6 +320,7 @@ impl WorkerSet {
             load_thresholds: None,
             prefill_router: None,
             encoder_router: None,
+            session_bindings: None,
             instance_count_rx: None,
             runtime_configs: None,
             lifecycle_cancellation: None,
@@ -566,6 +579,37 @@ impl WorkerSet {
         Some(rx.borrow().iter().copied().collect())
     }
 
+    pub(crate) fn set_session_bindings(&mut self, bindings: Option<SessionBindings>) {
+        self.session_bindings = bindings;
+    }
+
+    /// Whether this set's router holds a live binding of `session` to a worker still in the set,
+    /// on a data-parallel rank that worker still has.
+    pub(crate) fn holds_session_binding(&self, session: &SessionAffinityId) -> bool {
+        let Some(bindings) = &self.session_bindings else {
+            return false;
+        };
+        let Ok(Some(target)) = bindings.affinity.query_target(session, None) else {
+            return false;
+        };
+        let in_set = self
+            .instance_count_rx
+            .as_ref()
+            .is_some_and(|rx| rx.borrow().contains(&target.worker_id));
+        // Mirrors the router's check: an unknown config or an unranked target is accepted.
+        in_set
+            && target.dp_rank.is_none_or(|rank| {
+                bindings
+                    .configs
+                    .borrow()
+                    .get(&target.worker_id)
+                    .is_none_or(|config| {
+                        let start = config.data_parallel_start_rank;
+                        (start..start.saturating_add(config.data_parallel_size)).contains(&rank)
+                    })
+            })
+    }
+
     /// Number of active workers in this set, derived from the Client's discovery watcher.
     /// Returns 1 for in-process models (no watcher) since they always have one local worker.
     pub fn worker_count(&self) -> usize {
@@ -789,6 +833,7 @@ impl WorkerSet {
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
             encoder_router: self.encoder_router.clone(),
+            session_bindings: self.session_bindings.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
             runtime_configs: self.runtime_configs.clone(),
             lifecycle_cancellation: self

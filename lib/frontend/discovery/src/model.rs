@@ -16,6 +16,7 @@ use serde::Serialize;
 use super::ModelManagerError;
 use super::worker_set::WorkerSet;
 use crate::chat_input::ChatInputPolicy;
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_model_card::decision::{DecisionExecution, ScoringBackend};
 use dynamo_model_card::local_model::runtime_config::{
@@ -894,6 +895,7 @@ impl Model {
         let require_compatible = advertised.any(|(_, capabilities)| supports(capabilities));
         self.select_worker_set_from_snapshot(
             &worker_sets,
+            None,
             |ws| {
                 let (_, capabilities) = ws.decision_profile()?;
                 (ws.has_decision_engine() && (!require_compatible || supports(capabilities)))
@@ -959,6 +961,7 @@ impl Model {
     }
 
     /// Keep omission aligned with the selected deployment, including its media-processing peers.
+    #[cfg(test)]
     pub(crate) fn get_chat_engine_with_image_policy(
         &self,
     ) -> Result<ChatEngineSelection, ModelManagerError> {
@@ -970,6 +973,15 @@ impl Model {
         &self,
         capability: Option<&str>,
     ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
+        self.get_chat_engine_for_session(capability, None)
+    }
+
+    /// A session bound by one set's router stays on that set; others get the weighted choice.
+    pub(crate) fn get_chat_engine_for_session(
+        &self,
+        capability: Option<&str>,
+        session: Option<&SessionAffinityId>,
+    ) -> Result<Option<ChatEngineSelection>, ModelManagerError> {
         if let Some(capability) = capability
             && !self.has_chat_engine_for_capability(capability)
         {
@@ -979,7 +991,10 @@ impl Model {
                 Err(self.engine_error(false))
             };
         }
-        self.select_worker_set_with_projection(
+        let worker_sets = self.worker_sets.load();
+        self.select_worker_set_from_snapshot(
+            &worker_sets,
+            session,
             |ws| {
                 if capability.is_some_and(|capability| !ws.supports_runtime_capability(capability))
                 {
@@ -1137,12 +1152,13 @@ impl Model {
         // candidate eligibility, so a concurrent add/remove can't make us treat a
         // namespace as complete while routing to a set that lost a peer.
         let worker_sets = self.worker_sets.load();
-        self.select_worker_set_from_snapshot(&worker_sets, extract, count_workers, project)
+        self.select_worker_set_from_snapshot(&worker_sets, None, extract, count_workers, project)
     }
 
     fn select_worker_set_from_snapshot<T, U, F, C, M>(
         &self,
         worker_sets: &WorkerSetMap,
+        session: Option<&SessionAffinityId>,
         extract: F,
         count_workers: C,
         project: M,
@@ -1201,6 +1217,24 @@ impl Model {
                 .into_iter()
                 .next()
                 .map(|(val, _, ws)| project(val, ws));
+        }
+
+        // A live binding keeps the session on its set; several hits resolve to the lowest set key.
+        let set_key = |ws: &WorkerSet| {
+            worker_sets
+                .iter()
+                .find_map(|(key, set)| std::ptr::eq(set.as_ref(), ws).then_some(key))
+        };
+        if let Some(session) = session
+            && let Some(index) = eligible
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, ws))| ws.holds_session_binding(session))
+                .min_by_key(|(_, (_, _, ws))| set_key(ws))
+                .map(|(index, _)| index)
+        {
+            let (val, _, ws) = eligible.into_iter().nth(index)?;
+            return Some(project(val, ws));
         }
 
         // Weighted random selection proportional to worker count
@@ -2768,6 +2802,102 @@ mod tests {
         model.add_worker_set("ns1".to_string(), Arc::new(ws));
 
         assert!(model.is_ready_to_serve());
+    }
+
+    /// A session that one set's router binds keeps choosing that set during a rollout; an
+    /// unbound session, or one bound to a worker or rank that left its set, gets the weighted
+    /// choice; a session bound in two sets resolves to the lower set key.
+    #[tokio::test]
+    async fn test_chat_selection_keeps_a_bound_session_on_its_worker_set() {
+        use crate::worker_set::SessionBindings;
+        use dynamo_router_host::session_affinity::{
+            AffinityCoordinator, AffinityTarget, SessionAffinityMode,
+        };
+        use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
+        let make_set = |namespace: &str,
+                        worker_ids: Vec<u64>,
+                        affinity: &AffinityCoordinator,
+                        configs: RuntimeConfigWatch| {
+            let mut card = ModelDeploymentCard::default();
+            card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            let mut ws = WorkerSet::new(namespace.into(), format!("{namespace}-mdc"), card);
+            let (workers, workers_rx) = watch::channel(worker_ids);
+            ws.set_instance_watcher(workers_rx);
+            let engine = make_test_chat_engine();
+            ws.chat_engine = Some(engine.clone());
+            ws.set_session_bindings(Some(SessionBindings {
+                affinity: affinity.clone(),
+                configs,
+            }));
+            (ws, engine, workers)
+        };
+        let ttl = std::time::Duration::from_secs(600);
+        let old_affinity = AffinityCoordinator::new(ttl, SessionAffinityMode::Hard).unwrap();
+        let new_affinity = AffinityCoordinator::new(ttl, SessionAffinityMode::Hard).unwrap();
+        let config = dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
+            data_parallel_size: 2,
+            ..Default::default()
+        };
+        let (_old_configs, old_configs) = watch::channel(HashMap::new());
+        let (_new_configs, new_configs) = watch::channel(HashMap::from([(100, config)]));
+        let (old, old_engine, _old_workers) =
+            make_set("old", (1..=16).collect(), &old_affinity, old_configs);
+        let (new, new_engine, new_workers) = make_set("new", vec![100], &new_affinity, new_configs);
+        let model = Model::new("m".into());
+        model.add_worker_set("old".into(), Arc::new(old));
+        model.add_worker_set("new".into(), Arc::new(new));
+
+        let on_old = SessionAffinityId::new("on-old");
+        let on_new = SessionAffinityId::new("on-new");
+        let _old_lease = old_affinity
+            .bind_for_test(&on_old, AffinityTarget::new(3, None))
+            .await
+            .unwrap();
+        let _new_lease = new_affinity
+            .bind_for_test(&on_new, AffinityTarget::new(100, None))
+            .await
+            .unwrap();
+        let pick = |session: &SessionAffinityId| {
+            model
+                .get_chat_engine_for_session(None, Some(session))
+                .unwrap()
+                .unwrap()
+                .engine
+        };
+        let on_both = SessionAffinityId::new("on-both");
+        let _both_old = old_affinity
+            .bind_for_test(&on_both, AffinityTarget::new(4, None))
+            .await
+            .unwrap();
+        let _both_new = new_affinity
+            .bind_for_test(&on_both, AffinityTarget::new(100, Some(1)))
+            .await
+            .unwrap();
+        for _ in 0..200 {
+            assert!(Arc::ptr_eq(&pick(&on_old), &old_engine));
+            assert!(Arc::ptr_eq(&pick(&on_new), &new_engine));
+            assert!(Arc::ptr_eq(&pick(&on_both), &new_engine));
+        }
+
+        // A binding to a rank the worker no longer has does not decide the set.
+        let stale_rank = SessionAffinityId::new("stale-rank");
+        let _stale_lease = new_affinity
+            .bind_for_test(&stale_rank, AffinityTarget::new(100, Some(5)))
+            .await
+            .unwrap();
+        let picks: Vec<_> = (0..2000).map(|_| pick(&stale_rank)).collect();
+        assert!(picks.iter().any(|engine| Arc::ptr_eq(engine, &old_engine)));
+
+        // Unbound sessions keep the weighted choice across both sets.
+        let unbound = SessionAffinityId::new("unbound");
+        let picks: Vec<_> = (0..2000).map(|_| pick(&unbound)).collect();
+        assert!(picks.iter().any(|engine| Arc::ptr_eq(engine, &old_engine)));
+        assert!(picks.iter().any(|engine| Arc::ptr_eq(engine, &new_engine)));
+
+        // The bound worker left its set: the binding no longer decides the set.
+        new_workers.send_replace(vec![101]);
+        let picks: Vec<_> = (0..2000).map(|_| pick(&on_new)).collect();
+        assert!(picks.iter().any(|engine| Arc::ptr_eq(engine, &old_engine)));
     }
 
     /// Build a chat completions engine backed by the in-tree echo engine.

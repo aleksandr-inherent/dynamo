@@ -173,6 +173,17 @@ impl AffinityCoordinator {
             .map_err(affinity_error)
     }
 
+    /// Bind `session_id` to `target` as a committed dispatch would, for tests outside this crate.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn bind_for_test(
+        &self,
+        session_id: &SessionAffinityId,
+        target: AffinityTarget,
+    ) -> Result<AffinityLease, Error> {
+        let hold = self.acquire(session_id, None).await?;
+        self.commit(hold, target)
+    }
+
     pub(crate) fn mode(&self) -> SessionAffinityMode {
         self.inner.table.mode()
     }

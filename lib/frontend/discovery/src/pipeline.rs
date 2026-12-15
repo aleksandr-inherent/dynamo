@@ -26,7 +26,7 @@ use dynamo_preprocessor::backend::Backend;
 use dynamo_router_host::{
     EncoderRouter, KvRouter, PrefillRouter, RoutingHost,
     migration::Migration,
-    session_affinity::{SessionAffinityMode, create_affinity_coordinator},
+    session_affinity::{AffinityCoordinator, SessionAffinityMode, create_affinity_coordinator},
 };
 use dynamo_runtime::{
     component::Client,
@@ -69,6 +69,7 @@ pub struct PreprocessedRouting {
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     prefill_router: Arc<PrefillRouter>,
     encoder_router: Arc<EncoderRouter>,
+    session_affinity: Option<AffinityCoordinator>,
 }
 
 async fn wait_for_min_initial_workers(
@@ -271,7 +272,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         RoutingHost::builder(router_client, router_mode)
             .kv_router(chooser)
             .load_context(load_context)
-            .affinity_coordinator(affinity)
+            .affinity_coordinator(affinity.clone())
             .lora_policy(lora_policy)
             .multimodal_cache(embedding_cache_indexer.zip(cache_key_extractor))
             .build()
@@ -287,10 +288,16 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         backend_engine,
         prefill_router,
         encoder_router,
+        session_affinity: affinity,
     })
 }
 
 impl PreprocessedRouting {
+    /// The set's session bindings, when its routing has session affinity.
+    pub(crate) fn session_affinity(&self) -> Option<AffinityCoordinator> {
+        self.session_affinity.clone()
+    }
+
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
     pub fn build_pipeline<Req, Resp>(
         &self,
